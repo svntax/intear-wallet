@@ -6,6 +6,7 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use borsh::BorshSerialize;
 use chrono::{DateTime, Utc};
 use leptos::{prelude::*, task::spawn_local};
+use leptos_router::hooks::use_location;
 use near_min_api::types::{
     AccountId, CryptoHash,
     near_crypto::{PublicKey, Signature},
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsCast;
 use web_sys::{Window, js_sys::Date};
 
-use crate::utils::is_debug_enabled;
+use crate::{pages::connect::submit_tauri_response, utils::is_debug_enabled};
 use crate::{
     contexts::connected_apps_context::{ConnectedApp, ConnectorVersion},
     pages::settings::LedgerSelector,
@@ -1403,6 +1404,8 @@ pub fn SignMessage() -> impl IntoView {
     let (loading, set_loading) = signal(true);
     let (request_data, set_request_data) = signal::<Option<SignMessageRequest>>(None);
     let (origin, set_origin) = signal::<String>("*".to_string());
+    let (tauri_session_id, set_tauri_session_id) = signal::<Option<String>>(None);
+    let (error, set_error) = signal::<Option<String>>(None);
     let ConnectedAppsContext { apps, .. } = expect_context::<ConnectedAppsContext>();
     let accounts_context = expect_context::<AccountsContext>();
     let ledger_signing_state = accounts_context.ledger_signing_state;
@@ -1451,18 +1454,109 @@ pub fn SignMessage() -> impl IntoView {
         }
     });
 
-    let post_to_opener = move |message: SendMessage| {
-        let js_value = match connected_app() {
-            Some(ConnectedApp {
-                connector_version: ConnectorVersion::V1 | ConnectorVersion::V2,
-                ..
-            }) => serialize_to_js_value_old(&message).unwrap(),
-            _ => serialize_to_js_value(&message).unwrap(),
-        };
-        opener()
-            .post_message(&js_value, &origin.read_untracked())
-            .expect("Failed to send message");
+    let post_to_opener = move |message: SendMessage, close_window: bool| {
+        if let Some(session_id) = tauri_session_id.get_untracked() {
+            spawn_local(submit_tauri_response(session_id, message, close_window));
+        } else {
+            let js_value = match connected_app() {
+                Some(ConnectedApp {
+                    connector_version: ConnectorVersion::V1 | ConnectorVersion::V2,
+                    ..
+                }) => serialize_to_js_value_old(&message).unwrap(),
+                _ => serialize_to_js_value(&message).unwrap(),
+            };
+            opener()
+                .post_message(&js_value, &origin.read_untracked())
+                .expect("Failed to send message");
+        }
     };
+
+    let retrieve_bridge_session = move |session_id: String| {
+        spawn_local(async move {
+            let url = dotenvy_macro::dotenv!("SHARED_LOGOUT_BRIDGE_SERVICE_ADDR");
+            let retrieve_url = format!("{url}/api/session/{session_id}/retrieve-request");
+
+            match reqwest::Client::new().get(&retrieve_url).send().await {
+                Ok(response) if response.status().is_success() => {
+                    match response.json::<serde_json::Value>().await {
+                        Ok(json) => {
+                            if let Some(message) = json.get("message") {
+                                let Some(message) = message.as_str() else {
+                                    log::error!("Bridge: Message is not a string");
+                                    set_error(Some(
+                                        "Failed to receive sign request: message is not a string"
+                                            .to_string(),
+                                    ));
+                                    set_loading(false);
+                                    return;
+                                };
+                                let message =
+                                    match serde_json::from_str::<ReceiveMessage>(message) {
+                                        Ok(message) => message,
+                                        Err(e) => {
+                                            log::error!("Bridge: Failed to parse message: {e}");
+                                            set_error(Some(format!(
+                                                "Failed to parse the sign request from the app: {e}"
+                                            )));
+                                            set_loading(false);
+                                            return;
+                                        }
+                                    };
+                                log::info!("Bridge: Request data: {:?}", message);
+                                set_tauri_session_id(Some(session_id.clone()));
+                                match message {
+                                    ReceiveMessage::SignMessage { data } => {
+                                        process_sign_message(data, "".to_string());
+                                    }
+                                }
+                            } else {
+                                log::warn!("Bridge: No message field in response");
+                                set_error(Some("No message field in response".to_string()));
+                                set_loading(false);
+                            }
+                        }
+                        Err(e) => {
+                            log::error!("Bridge: Failed to parse response JSON: {e}");
+                            set_error(Some(format!(
+                                "Failed to parse bridge response JSON: {e}"
+                            )));
+                            set_loading(false);
+                        }
+                    }
+                }
+                Ok(response) => {
+                    log::error!(
+                        "Bridge: Bridge service responded with status {}",
+                        response.status()
+                    );
+                    set_error(Some(format!(
+                        "Bridge service returned an error (HTTP {})",
+                        response.status()
+                    )));
+                    set_loading(false);
+                }
+                Err(e) => {
+                    log::error!("Bridge: Failed to connect to bridge service: {e}");
+                    set_error(Some(
+                        "Failed to connect to the sign-message bridge service".to_string(),
+                    ));
+                    set_loading(false);
+                }
+            }
+        });
+    };
+
+    // Check for session_id in URL query parameters (e.g. ?session_id=abc123)
+    Effect::new(move |_| {
+        let location = use_location();
+        let params = location.query.get();
+        if let Some(session_id) = params.get("session_id")
+            && !session_id.is_empty()
+        {
+            log::info!("Found session_id in URL: {session_id}");
+            retrieve_bridge_session(session_id.clone());
+        }
+    });
 
     window_event_listener(leptos::ev::message, move |event| {
         if is_debug_enabled() {
@@ -1596,7 +1690,7 @@ pub fn SignMessage() -> impl IntoView {
                     }),
                 },
             };
-            post_to_opener(message);
+            post_to_opener(message, true);
         });
     };
 
@@ -1604,25 +1698,40 @@ pub fn SignMessage() -> impl IntoView {
         let message = SendMessage::Error {
             message: TranslationKey::PagesSignMessageUserRejectedSignature.format(&[]),
         };
-        post_to_opener(message);
+        post_to_opener(message, true);
     };
 
     view! {
         <div class="flex flex-col items-center justify-center min-h-[calc(80vh-100px)] p-4">
             {move || {
                 if loading.get() {
-                    view! {
-                        <div class="flex flex-col items-center gap-4">
-                            <div class="animate-spin rounded-full h-8 w-8 border-t-2 border-white"></div>
-                            <p class="text-white text-lg">
-                                {move || {
-                                    TranslationKey::PagesSignMessageReceivingMessageToSign
-                                        .format(&[])
-                                }}
-                            </p>
-                        </div>
+                    if let Some(error_msg) = error.get() {
+                        view! {
+                            <div class="flex flex-col items-center gap-4 text-center max-w-sm">
+                                <p class="text-red-400 text-lg font-semibold">
+                                    {move || {
+                                        TranslationKey::PagesSignMessageSignRequestErrorTitle
+                                            .format(&[])
+                                    }}
+                                </p>
+                                <p class="text-neutral-300 text-sm">{error_msg}</p>
+                            </div>
+                        }
+                            .into_any()
+                    } else {
+                        view! {
+                            <div class="flex flex-col items-center gap-4">
+                                <div class="animate-spin rounded-full h-8 w-8 border-t-2 border-white"></div>
+                                <p class="text-white text-lg">
+                                    {move || {
+                                        TranslationKey::PagesSignMessageReceivingMessageToSign
+                                            .format(&[])
+                                    }}
+                                </p>
+                            </div>
+                        }
+                            .into_any()
                     }
-                        .into_any()
                 } else {
                     view! {
                         <div class="flex flex-col items-center gap-6 max-w-md w-full">

@@ -38,6 +38,7 @@ members = [
     "ai-tools-service",
     "server",
     "web",
+    "src-tauri",
     "translation-macros",
     "intear-seed-phrase",
 ]

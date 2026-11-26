@@ -25,7 +25,7 @@ use std::{
     collections::HashMap, fmt::Display, ops::Deref, str::FromStr, sync::Arc, time::Duration,
 };
 use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
-use web_sys::js_sys::{Array, Function, Object, Reflect};
+use web_sys::js_sys::{Array, Function, Object, Promise, Reflect};
 use xyk_dex_types::XykDexEvent;
 
 use crate::contexts::{
@@ -1878,6 +1878,30 @@ pub fn proxify_url(url: &str, resolution: Resolution) -> String {
     let encoded_url =
         percent_encoding::utf8_percent_encode(url, percent_encoding::NON_ALPHANUMERIC).to_string();
     format!("{proxy_base}/media/{resolution}/{encoded_url}")
+}
+
+pub fn is_tauri() -> bool {
+    if let Ok(tauri_value) = Reflect::get(&window(), &"__TAURI__".into()) {
+        return !tauri_value.is_undefined();
+    }
+    false
+}
+
+pub fn is_android() -> bool {
+    if !is_tauri() {
+        return false;
+    }
+    platform() == "android"
+}
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = ["__TAURI__", "core"], js_name = "invoke")]
+    pub fn tauri_invoke(cmd: &str, args: &JsValue) -> Promise;
+    #[wasm_bindgen(js_namespace = ["__TAURI__", "core"], js_name = "invoke")]
+    pub fn tauri_invoke_no_args(cmd: &str) -> Promise;
+    #[wasm_bindgen(js_namespace = ["__TAURI_PLUGIN_OS__"])]
+    pub fn platform() -> String;
 }
 
 #[wasm_bindgen]
